@@ -8,6 +8,7 @@ load_dotenv()
 BASE=Path(__file__).resolve().parent
 db=sqlite3.connect(os.getenv('DB_PATH',str(BASE/'store.db')))
 db.executescript('''CREATE TABLE IF NOT EXISTS settings(g INTEGER,k TEXT,v TEXT,PRIMARY KEY(g,k)); CREATE TABLE IF NOT EXISTS subs(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,ends INTEGER); CREATE TABLE IF NOT EXISTS menu(g INTEGER,n TEXT,d TEXT,e TEXT,body TEXT,PRIMARY KEY(g,n));''')
+db.execute('CREATE TABLE IF NOT EXISTS review_log(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,days INTEGER,stars INTEGER,feedback TEXT,created INTEGER,message INTEGER)'); db.commit()
 def get(g,k,default=''):
  r=db.execute('SELECT v FROM settings WHERE g=? AND k=?',(g,k)).fetchone(); return r[0] if r else default
 def put(g,k,v):
@@ -19,7 +20,7 @@ async def reply(i,s):
 def emb(title=None,desc=None): return discord.Embed(title=title,description=desc,color=0x368fff)
 def customer(i): return i.guild and any(r.id==int(get(i.guild_id,'customer','0')) for r in i.user.roles)
 def options(g):
- return [discord.SelectOption(label='اشتراكي',value='sub',emoji='⏳',description='عرض الوقت المتبقي')] + [discord.SelectOption(label=n,value='m:'+n,description=d or None,emoji=e or None) for n,d,e in db.execute('SELECT n,d,e FROM menu WHERE g=? ORDER BY n',(g,))]
+ return [discord.SelectOption(label='اشتراكي',value='sub',description='عرض الوقت المتبقي')] + [discord.SelectOption(label=n,value='m:'+n,description=d or None,emoji=e or None) for n,d,e in db.execute('SELECT n,d,e FROM menu WHERE g=? ORDER BY n',(g,))]
 class Menu(discord.ui.Select):
  def __init__(self,g): super().__init__(custom_id='v2:menu',placeholder='اختر القسم المناسب',options=options(g))
  async def callback(self,i):
@@ -33,9 +34,13 @@ class Menu(discord.ui.Select):
   else:
    r=db.execute('SELECT body FROM menu WHERE g=? AND n=?',(i.guild_id,self.values[0][2:])).fetchone()
    await reply(i,r[0] if r else 'القسم غير موجود.')
+  try: await i.message.edit(view=Panel(i.guild_id))
+  except discord.HTTPException: pass
 class Panel(discord.ui.View):
  def __init__(self,g): super().__init__(timeout=None); self.add_item(Menu(g))
 class Review(discord.ui.Modal,title='تقييم المتجر'):
+ def __init__(self,days):
+  super().__init__(); self.days=days
  stars=discord.ui.TextInput(label='عدد النجوم من 1 إلى 5',max_length=1)
  feedback=discord.ui.TextInput(label='رأيك',style=discord.TextStyle.paragraph,max_length=1000)
  async def on_submit(self,i):
@@ -46,22 +51,42 @@ class Review(discord.ui.Modal,title='تقييم المتجر'):
   ch=i.guild.get_channel(int(get(i.guild_id,'reviews','0')))
   if not ch: return await reply(i,'لم يتم تحديد روم التقييمات.')
   await i.response.defer(ephemeral=True)
-  e=emb('✦ New Customer Review'); e.add_field(name='Customer',value=i.user.mention,inline=False); e.add_field(name='Rating',value='⭐'*n,inline=False); e.add_field(name='Feedback',value=str(self.feedback),inline=False); e.set_thumbnail(url=i.user.display_avatar.url); e.set_footer(text='VIAGRA STORE • Verified Customer'); e.timestamp=discord.utils.utcnow()
+  e=emb('✦ New Customer Review'); e.add_field(name='Customer',value=i.user.mention,inline=False); e.add_field(name='Rating',value='⭐'*n,inline=False); e.add_field(name='Duration',value={1:'يوم',7:'أسبوع',30:'شهر'}[self.days],inline=False); e.add_field(name='Feedback',value=str(self.feedback),inline=False); e.set_thumbnail(url=i.user.display_avatar.url); e.set_footer(text='VIAGRA STORE • Verified Customer'); e.timestamp=discord.utils.utcnow()
   url=get(i.guild_id,'review_image'); kwargs={}
   if url and Path(url).is_file():
    path=Path(url); e.set_image(url='attachment://'+path.name); kwargs['file']=discord.File(path)
   elif url.startswith('https://'): e.set_image(url=url)
   elif (BASE/'review.png').exists(): e.set_image(url='attachment://review.png'); kwargs['file']=discord.File(BASE/'review.png')
-  await ch.send(embed=e,allowed_mentions=discord.AllowedMentions.none(),**kwargs); await reply(i,'تم إرسال تقييمك.')
+  msg=await ch.send(embed=e,allowed_mentions=discord.AllowedMentions.none(),**kwargs); db.execute('INSERT INTO review_log(g,u,days,stars,feedback,created,message) VALUES(?,?,?,?,?,?,?)',(i.guild_id,i.user.id,self.days,n,str(self.feedback),int(time.time()),msg.id)); db.commit(); await reply(i,'تم إرسال تقييمك.')
+class DurationView(discord.ui.View):
+ def __init__(self): super().__init__(timeout=180)
+ @discord.ui.select(placeholder='اختر مدة المنتج',options=[discord.SelectOption(label=n,value=str(d)) for n,d in [('يوم',1),('أسبوع',7),('شهر',30)]])
+ async def choose(self,i,select):
+  if not customer(i): return await reply(i,'التقييم للعملاء فقط.')
+  await i.response.send_modal(Review(int(select.values[0])))
+class ReviewButton(discord.ui.View):
+ def __init__(self): super().__init__(timeout=None)
+ @discord.ui.button(label='تقييم المتجر',style=discord.ButtonStyle.primary,custom_id='v3:review')
+ async def start(self,i,button):
+  if not customer(i): return await reply(i,'التقييم للعملاء فقط.')
+  await i.response.send_message('اختر مدة المنتج:',view=DurationView(),ephemeral=True)
 class Bot(commands.Bot):
  async def setup_hook(self):
+  self.add_view(ReviewButton())
   guild=os.getenv('GUILD_ID');
   if guild:
    g=discord.Object(id=int(guild)); self.tree.copy_global_to(guild=g); await self.tree.sync(guild=g)
   else: await self.tree.sync()
   for (g,c,m) in [(g,int(get(g,'panel_channel','0')),int(get(g,'panel_message','0'))) for (g,) in db.execute('SELECT DISTINCT g FROM settings').fetchall()]:
    if m: self.add_view(Panel(g),message_id=m)
-bot=Bot(command_prefix='!',intents=discord.Intents.default())
+intents=discord.Intents.default(); intents.message_content=True
+bot=Bot(command_prefix='!',intents=intents)
+@bot.event
+async def on_message(message):
+ if message.author.bot or not message.guild: return
+ if message.content.strip()=='تقييم':
+  await message.channel.send('شاركنا تجربتك مع المتجر.',view=ReviewButton())
+ await bot.process_commands(message)
 @bot.tree.command(name='اعدادات',description='تحديد رتبة العملاء وروم التقييمات والصور')
 @app_commands.default_permissions(administrator=True)
 async def setup(i:discord.Interaction,customer_role:discord.Role,reviews:discord.TextChannel,panel_image:discord.Attachment=None,review_image:discord.Attachment=None):
@@ -146,7 +171,15 @@ async def addcustomer(i:discord.Interaction,member:discord.Member):
 @bot.tree.command(name='تقييم',description='تقييم المتجر')
 async def review(i:discord.Interaction):
  if not customer(i): return await reply(i,'التقييم للعملاء فقط.')
- await i.response.send_modal(Review())
+ await i.response.send_message('اختر مدة المنتج:',view=DurationView(),ephemeral=True)
+@bot.tree.command(name='تحقق-اشتراك',description='عرض اشتراكات عضو للإدارة فقط')
+@app_commands.default_permissions(administrator=True)
+async def checksub(i:discord.Interaction,member:discord.Member):
+ if not admin(i): return await reply(i,'للإدارة فقط.')
+ rows=db.execute('SELECT ends FROM subs WHERE g=? AND u=? ORDER BY ends DESC LIMIT 15',(i.guild_id,member.id)).fetchall()
+ now=int(time.time()); lines=[f"{'نشط' if end>now else 'منتهي'} • <t:{end}:F> • <t:{end}:R>" for (end,) in rows]
+ role=i.guild.get_role(int(get(i.guild_id,'customer','0')))
+ await i.response.send_message(embed=emb('اشتراكات العضو',member.mention+'\nرتبة العميل: '+('نعم' if role and role in member.roles else 'لا')+'\n'+('\n'.join(lines) or 'لا يوجد اشتراك.')),ephemeral=True)
 @bot.tree.error
 async def error(i,e):
  print(repr(e)); await reply(i,'تعذر تنفيذ الأمر. تحقق من صلاحيات البوت والإعدادات.')
