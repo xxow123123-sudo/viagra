@@ -1,1 +1,2 @@
-VIAGRA V4: Replace bot.py, retain .env and store.db. Enable Message Content Intent. /ادارة for settings (role and channel IDs), /لوحة-العملاء to publish. Delivery posts in current channel; use a private customer channel. Codes are self-reported, not validated licenses.
+VIAGRA V5
+Replace bot.py, preserve .env and store.db. Four slash commands. Existing codes keep unknown duration.

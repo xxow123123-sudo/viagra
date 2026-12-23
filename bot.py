@@ -10,6 +10,8 @@ db=sqlite3.connect(os.getenv('DB_PATH',str(BASE/'store.db')))
 db.executescript('''CREATE TABLE IF NOT EXISTS settings(g INTEGER,k TEXT,v TEXT,PRIMARY KEY(g,k)); CREATE TABLE IF NOT EXISTS subs(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,ends INTEGER); CREATE TABLE IF NOT EXISTS menu(g INTEGER,n TEXT,d TEXT,e TEXT,body TEXT,PRIMARY KEY(g,n));''')
 db.execute('CREATE TABLE IF NOT EXISTS review_log(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,days INTEGER,stars INTEGER,feedback TEXT,created INTEGER,message INTEGER)'); db.commit()
 db.execute('CREATE TABLE IF NOT EXISTS codes(g INTEGER,u INTEGER,code TEXT,created INTEGER,PRIMARY KEY(g,code))'); db.commit()
+if 'days' not in [r[1] for r in db.execute('PRAGMA table_info(codes)')]:
+ db.execute('ALTER TABLE codes ADD COLUMN days INTEGER'); db.commit()
 def get(g,k,default=''):
  r=db.execute('SELECT v FROM settings WHERE g=? AND k=?',(g,k)).fetchone(); return r[0] if r else default
 def put(g,k,v):
@@ -80,14 +82,8 @@ class Bot(commands.Bot):
   else: await self.tree.sync()
   for (g,c,m) in [(g,int(get(g,'panel_channel','0')),int(get(g,'panel_message','0'))) for (g,) in db.execute('SELECT DISTINCT g FROM settings').fetchall()]:
    if m: self.add_view(Panel(g),message_id=m)
-intents=discord.Intents.default(); intents.message_content=True
+intents=discord.Intents.default(); intents.message_content=False
 bot=Bot(command_prefix='!',intents=intents)
-@bot.event
-async def on_message(message):
- if message.author.bot or not message.guild: return
- if message.content.strip()=='تقييم':
-  await message.channel.send('شاركنا تجربتك مع المتجر.',view=ReviewButton())
- await bot.process_commands(message)
 async def setup(i:discord.Interaction,customer_role:discord.Role,reviews:discord.TextChannel,panel_image:discord.Attachment=None,review_image:discord.Attachment=None):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  put(i.guild_id,'customer',customer_role.id); put(i.guild_id,'reviews',reviews.id)
@@ -169,9 +165,11 @@ async def error(i,e):
 
 
 def code_text(g,u):
- rows=db.execute('SELECT code FROM codes WHERE g=? AND u=? ORDER BY created DESC',(g,u)).fetchall()
- return '\n\nالأكواد:\n'+('\n'.join('`'+discord.utils.escape_markdown(c)+'`' for (c,) in rows[:15]) or 'لا توجد أكواد.')
+ rows=db.execute('SELECT code,days FROM codes WHERE g=? AND u=? ORDER BY created DESC',(g,u)).fetchall()
+ return '\n\nالأكواد:\n'+('\n'.join('`'+discord.utils.escape_markdown(c)+'` — '+{1:'يوم',7:'أسبوع',30:'شهر'}.get(d,'مدة غير مسجلة') for c,d in rows[:15]) or 'لا توجد أكواد.')
 class CodeModal(discord.ui.Modal,title='إضافة الكود'):
+ def __init__(self,days):
+  super().__init__(); self.days=days
  code=discord.ui.TextInput(label='رمز المنتج',max_length=150)
  async def on_submit(self,i):
   if not customer(i): return await reply(i,'للعملاء فقط.')
@@ -180,20 +178,26 @@ class CodeModal(discord.ui.Modal,title='إضافة الكود'):
   ch=i.guild.get_channel(int(get(i.guild_id,'product_logs','0')))
   if not ch: return await reply(i,'لم يتم تحديد روم اللوق.')
   try:
-   db.execute('INSERT INTO codes VALUES(?,?,?,?)',(i.guild_id,i.user.id,c,int(time.time()))); db.commit()
+   db.execute('INSERT INTO codes(g,u,code,created,days) VALUES(?,?,?,?,?)',(i.guild_id,i.user.id,c,int(time.time()),self.days)); db.commit()
   except sqlite3.IntegrityError: return await reply(i,'الكود مسجل مسبقاً.')
   await i.response.defer(ephemeral=True)
-  try: await ch.send(embed=emb('Product Logs',f'العميل: {i.user.mention}\nالكود: ****{c[-4:] if len(c)>4 else ""}\nتم تسجيل الكود'),allowed_mentions=discord.AllowedMentions.none())
+  try: await ch.send(embed=emb('Product Logs',f'العميل: {i.user.mention}\nالكود: ****{c[-4:] if len(c)>4 else ""}\nالمدة: {self.days} يوم\nتم تسجيل الكود'),allowed_mentions=discord.AllowedMentions.none())
   except discord.HTTPException: return await reply(i,'تم حفظ الكود لكن تعذر إرسال اللوق. أبلغ الإدارة.')
   await reply(i,'تم تسجيل الكود.')
+class CodeDuration(discord.ui.View):
+ def __init__(self): super().__init__(timeout=180)
+ @discord.ui.select(placeholder='اختر مدة المنتج',options=[discord.SelectOption(label=n,value=str(d)) for n,d in [('يوم',1),('أسبوع',7),('شهر',30)]])
+ async def choose(self,i,select):
+  if not customer(i): return await reply(i,'للعملاء فقط.')
+  await i.response.send_modal(CodeModal(int(select.values[0])))
 class PurchaseView(discord.ui.View):
  def __init__(self): super().__init__(timeout=None)
  async def allowed(self,i):
-  return customer(i) and (not i.message.embeds or i.message.embeds[0].footer.text==str(i.user.id))
+  return customer(i) and (not i.message.embeds or i.message.embeds[0].footer.text in (None,'VIAGRA STORE',str(i.user.id)))
  @discord.ui.button(label='إضافة الكود',style=discord.ButtonStyle.primary,custom_id='v4:code')
  async def code(self,i,b):
   if not await self.allowed(i): return await reply(i,'هذه الرسالة ليست لك.')
-  await i.response.send_modal(CodeModal())
+  await i.response.send_message('اختر مدة المنتج:',view=CodeDuration(),ephemeral=True)
  @discord.ui.button(label='التقييم',style=discord.ButtonStyle.success,custom_id='v4:review')
  async def review(self,i,b):
   if not await self.allowed(i): return await reply(i,'هذه الرسالة ليست لك.')
@@ -252,4 +256,14 @@ class AdminView(discord.ui.View):
 async def manage(i:discord.Interaction):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  await i.response.send_message(embed=emb('VIAGRA | الإدارة','اختر العملية المطلوبة'),view=AdminView(),ephemeral=True)
+@bot.tree.command(name='تسليم',description='نشر زري تسجيل الكود والتقييم')
+@app_commands.default_permissions(administrator=True)
+async def deliver(i:discord.Interaction):
+ if not admin(i): return await reply(i,'للإدارة فقط.')
+ e=emb('VIAGRA | Purchase Completed','شكراً لشرائك من متجرنا.'); e.set_footer(text='VIAGRA STORE')
+ await i.response.send_message(embed=e,view=PurchaseView())
+@bot.tree.command(name='تقييم',description='نشر زر التقييم')
+async def review_panel(i:discord.Interaction):
+ if not (admin(i) or customer(i)): return await reply(i,'للعملاء والإدارة فقط.')
+ await i.response.send_message('شاركنا تجربتك مع المتجر.',view=ReviewButton())
 bot.run(os.environ['DISCORD_TOKEN'])
