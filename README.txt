@@ -1,2 +1,1 @@
-VIAGRA V2
-Stop the old bot, back up store.db and .env. Replace bot.py and upload panel.webp and requirements.txt. Keep store.db and .env unchanged. Start bot.py. Run /اعدادات, /لوحة-العملاء, /اضافة-قسم. Delete old panel messages manually. Review banner can be uploaded using /اعدادات review_image; until then reviews have no banner. Slash commands only. Existing subscriptions and settings are retained. No live Discord test performed.
+VIAGRA V4: Replace bot.py, retain .env and store.db. Enable Message Content Intent. /ادارة for settings (role and channel IDs), /لوحة-العملاء to publish. Delivery posts in current channel; use a private customer channel. Codes are self-reported, not validated licenses.

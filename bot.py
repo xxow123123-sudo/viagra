@@ -9,6 +9,7 @@ BASE=Path(__file__).resolve().parent
 db=sqlite3.connect(os.getenv('DB_PATH',str(BASE/'store.db')))
 db.executescript('''CREATE TABLE IF NOT EXISTS settings(g INTEGER,k TEXT,v TEXT,PRIMARY KEY(g,k)); CREATE TABLE IF NOT EXISTS subs(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,ends INTEGER); CREATE TABLE IF NOT EXISTS menu(g INTEGER,n TEXT,d TEXT,e TEXT,body TEXT,PRIMARY KEY(g,n));''')
 db.execute('CREATE TABLE IF NOT EXISTS review_log(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,days INTEGER,stars INTEGER,feedback TEXT,created INTEGER,message INTEGER)'); db.commit()
+db.execute('CREATE TABLE IF NOT EXISTS codes(g INTEGER,u INTEGER,code TEXT,created INTEGER,PRIMARY KEY(g,code))'); db.commit()
 def get(g,k,default=''):
  r=db.execute('SELECT v FROM settings WHERE g=? AND k=?',(g,k)).fetchone(); return r[0] if r else default
 def put(g,k,v):
@@ -30,7 +31,7 @@ class Menu(discord.ui.Select):
    for (end,) in rows[:15]:
     d,r=divmod(max(0,end-now),86400); h,r=divmod(r,3600); m=r//60
     lines.append(f'**{d} يوم، {h} ساعة، {m} دقيقة** • <t:{end}:F>' if end>now else f'منتهي • <t:{end}:F>')
-   await i.response.send_message(embed=emb('اشتراكي','\n'.join(lines) or 'لا يوجد لديك اشتراك مسجل.'),ephemeral=True)
+   await i.response.send_message(embed=emb('اشتراكي',('\n'.join(lines) or 'لا يوجد لديك اشتراك مسجل.') + code_text(i.guild_id,i.user.id)),ephemeral=True)
   else:
    r=db.execute('SELECT body FROM menu WHERE g=? AND n=?',(i.guild_id,self.values[0][2:])).fetchone()
    await reply(i,r[0] if r else 'القسم غير موجود.')
@@ -72,7 +73,7 @@ class ReviewButton(discord.ui.View):
   await i.response.send_message('اختر مدة المنتج:',view=DurationView(),ephemeral=True)
 class Bot(commands.Bot):
  async def setup_hook(self):
-  self.add_view(ReviewButton())
+  self.add_view(ReviewButton()); self.add_view(PurchaseView())
   guild=os.getenv('GUILD_ID');
   if guild:
    g=discord.Object(id=int(guild)); self.tree.copy_global_to(guild=g); await self.tree.sync(guild=g)
@@ -87,8 +88,6 @@ async def on_message(message):
  if message.content.strip()=='تقييم':
   await message.channel.send('شاركنا تجربتك مع المتجر.',view=ReviewButton())
  await bot.process_commands(message)
-@bot.tree.command(name='اعدادات',description='تحديد رتبة العملاء وروم التقييمات والصور')
-@app_commands.default_permissions(administrator=True)
 async def setup(i:discord.Interaction,customer_role:discord.Role,reviews:discord.TextChannel,panel_image:discord.Attachment=None,review_image:discord.Attachment=None):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  put(i.guild_id,'customer',customer_role.id); put(i.guild_id,'reviews',reviews.id)
@@ -98,8 +97,11 @@ async def setup(i:discord.Interaction,customer_role:discord.Role,reviews:discord
    path=BASE/f'{k}-{i.guild_id}.png'; await a.save(path); put(i.guild_id,k,str(path))
  await reply(i,'تم حفظ الإعدادات.')
 async def publish(i):
- g=i.guild_id; path=Path(get(g,'panel_image',str(BASE/'panel.webp'))); e=emb(); e.set_image(url='attachment://'+path.name)
- msg=await i.channel.send(embed=e,file=discord.File(path),view=Panel(g)); put(g,'panel_channel',msg.channel.id); put(g,'panel_message',msg.id)
+ g=i.guild_id; url=get(g,'panel_image',str(BASE/'panel.webp')); e=emb(); kwargs={}
+ if url.startswith('https://'): e.set_image(url=url)
+ else:
+  path=Path(url); e.set_image(url='attachment://'+path.name); kwargs['file']=discord.File(path)
+ msg=await i.channel.send(embed=e,view=Panel(g),**kwargs); put(g,'panel_channel',msg.channel.id); put(g,'panel_message',msg.id)
 async def refresh(i):
  g=i.guild_id; c=i.guild.get_channel(int(get(g,'panel_channel','0'))); m=int(get(g,'panel_message','0'))
  if c and m:
@@ -121,14 +123,8 @@ async def save_menu(i,name,description,emoji,content,edit):
  try: discord.SelectOption(label=name,emoji=emoji or None)
  except Exception: return await reply(i,'الإيموجي غير صالح.')
  db.execute('INSERT OR REPLACE INTO menu VALUES(?,?,?,?,?)',(i.guild_id,name,description,emoji,content.replace('\\n','\n'))); db.commit(); ok=await refresh(i); await reply(i,'تم الحفظ.' if ok else 'تم الحفظ، أعد نشر اللوحة.')
-@bot.tree.command(name='اضافة-قسم',description='إضافة قسم للقائمة')
-@app_commands.default_permissions(administrator=True)
 async def addmenu(i:discord.Interaction,name:str,description:str,emoji:str,content:str): await save_menu(i,name,description,emoji,content,False)
-@bot.tree.command(name='تعديل-قسم',description='تعديل قسم موجود')
-@app_commands.default_permissions(administrator=True)
 async def editmenu(i:discord.Interaction,name:str,description:str,emoji:str,content:str): await save_menu(i,name,description,emoji,content,True)
-@bot.tree.command(name='حذف-قسم',description='حذف قسم من القائمة')
-@app_commands.default_permissions(administrator=True)
 async def delmenu(i:discord.Interaction,name:str):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  db.execute('DELETE FROM menu WHERE g=? AND n=?',(i.guild_id,name)); db.commit(); await refresh(i); await reply(i,'تم الحذف.')
@@ -149,31 +145,18 @@ async def subscription(i,member,duration,custom_days,extend):
  else:
   end=now+days*86400; db.execute('INSERT INTO subs(g,u,ends) VALUES(?,?,?)',(i.guild_id,member.id,end))
  db.commit(); await reply(i,f'تم تسجيل اشتراك {member.mention} لمدة {days} يوم. الانتهاء <t:{end}:F>')
-@bot.tree.command(name='اضافة-اشتراك',description='إضافة اشتراك لشخص')
-@app_commands.default_permissions(administrator=True)
-@app_commands.choices(duration=choices)
 async def addsub(i:discord.Interaction,member:discord.Member,duration:app_commands.Choice[int],custom_days:int=0): await subscription(i,member,duration,custom_days,False)
-@bot.tree.command(name='تمديد-اشتراك',description='تمديد أحدث اشتراك نشط')
-@app_commands.default_permissions(administrator=True)
-@app_commands.choices(duration=choices)
 async def extendsub(i:discord.Interaction,member:discord.Member,duration:app_commands.Choice[int],custom_days:int=0): await subscription(i,member,duration,custom_days,True)
-@bot.tree.command(name='حذف-اشتراك',description='حذف جميع اشتراكات الشخص دون سحب الرتبة')
-@app_commands.default_permissions(administrator=True)
 async def delsub(i:discord.Interaction,member:discord.Member):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  db.execute('DELETE FROM subs WHERE g=? AND u=?',(i.guild_id,member.id)); db.commit(); await reply(i,'تم حذف الاشتراكات دون سحب الرتبة.')
-@bot.tree.command(name='اضافة-عميل',description='منح رتبة العميل الدائمة فقط')
-@app_commands.default_permissions(administrator=True)
 async def addcustomer(i:discord.Interaction,member:discord.Member):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  await i.response.defer(ephemeral=True)
  if await grant(i,member): await reply(i,'تم منح الرتبة.')
-@bot.tree.command(name='تقييم',description='تقييم المتجر')
 async def review(i:discord.Interaction):
  if not customer(i): return await reply(i,'التقييم للعملاء فقط.')
  await i.response.send_message('اختر مدة المنتج:',view=DurationView(),ephemeral=True)
-@bot.tree.command(name='تحقق-اشتراك',description='عرض اشتراكات عضو للإدارة فقط')
-@app_commands.default_permissions(administrator=True)
 async def checksub(i:discord.Interaction,member:discord.Member):
  if not admin(i): return await reply(i,'للإدارة فقط.')
  rows=db.execute('SELECT ends FROM subs WHERE g=? AND u=? ORDER BY ends DESC LIMIT 15',(i.guild_id,member.id)).fetchall()
@@ -183,4 +166,90 @@ async def checksub(i:discord.Interaction,member:discord.Member):
 @bot.tree.error
 async def error(i,e):
  print(repr(e)); await reply(i,'تعذر تنفيذ الأمر. تحقق من صلاحيات البوت والإعدادات.')
+
+
+def code_text(g,u):
+ rows=db.execute('SELECT code FROM codes WHERE g=? AND u=? ORDER BY created DESC',(g,u)).fetchall()
+ return '\n\nالأكواد:\n'+('\n'.join('`'+discord.utils.escape_markdown(c)+'`' for (c,) in rows[:15]) or 'لا توجد أكواد.')
+class CodeModal(discord.ui.Modal,title='إضافة الكود'):
+ code=discord.ui.TextInput(label='رمز المنتج',max_length=150)
+ async def on_submit(self,i):
+  if not customer(i): return await reply(i,'للعملاء فقط.')
+  c=str(self.code).strip()
+  if not c or any(x in c for x in ('`','\n','\r')): return await reply(i,'رمز غير صالح.')
+  ch=i.guild.get_channel(int(get(i.guild_id,'product_logs','0')))
+  if not ch: return await reply(i,'لم يتم تحديد روم اللوق.')
+  try:
+   db.execute('INSERT INTO codes VALUES(?,?,?,?)',(i.guild_id,i.user.id,c,int(time.time()))); db.commit()
+  except sqlite3.IntegrityError: return await reply(i,'الكود مسجل مسبقاً.')
+  await i.response.defer(ephemeral=True)
+  try: await ch.send(embed=emb('Product Logs',f'العميل: {i.user.mention}\nالكود: ****{c[-4:] if len(c)>4 else ""}\nتم تسجيل الكود'),allowed_mentions=discord.AllowedMentions.none())
+  except discord.HTTPException: return await reply(i,'تم حفظ الكود لكن تعذر إرسال اللوق. أبلغ الإدارة.')
+  await reply(i,'تم تسجيل الكود.')
+class PurchaseView(discord.ui.View):
+ def __init__(self): super().__init__(timeout=None)
+ async def allowed(self,i):
+  return customer(i) and (not i.message.embeds or i.message.embeds[0].footer.text==str(i.user.id))
+ @discord.ui.button(label='إضافة الكود',style=discord.ButtonStyle.primary,custom_id='v4:code')
+ async def code(self,i,b):
+  if not await self.allowed(i): return await reply(i,'هذه الرسالة ليست لك.')
+  await i.response.send_modal(CodeModal())
+ @discord.ui.button(label='التقييم',style=discord.ButtonStyle.success,custom_id='v4:review')
+ async def review(self,i,b):
+  if not await self.allowed(i): return await reply(i,'هذه الرسالة ليست لك.')
+  await i.response.send_message('اختر مدة المنتج:',view=DurationView(),ephemeral=True)
+class Fields(discord.ui.Modal):
+ def __init__(self,action,member=None):
+  super().__init__(title=action); self.action=action; self.member=member
+  labels={'اضافة اشتراك':['المدة بالأيام'], 'تمديد اشتراك':['المدة بالأيام'], 'حذف كود':['الكود'], 'إضافة قسم':['الاسم','الوصف','الإيموجي','المحتوى'], 'تعديل قسم':['الاسم الحالي','الوصف','الإيموجي','المحتوى'], 'حذف قسم':['الاسم'], 'الإعدادات':['ID رتبة العملاء','ID روم التقييمات','ID روم اللوق','رابط صورة اللوحة (اختياري)','رابط صورة التقييم (اختياري)']}[action]
+  for j,l in enumerate(labels): self.add_item(discord.ui.TextInput(label=l,required=j==0 or (action=='الإعدادات' and j<3) or (action in ('إضافة قسم','تعديل قسم') and j==3),max_length=1900 if l=='المحتوى' else 500,style=discord.TextStyle.paragraph if l=='المحتوى' else discord.TextStyle.short))
+ async def on_submit(self,i):
+  if not admin(i): return await reply(i,'للإدارة فقط.')
+  a=self.action; v=[str(x) for x in self.children]; g=i.guild_id
+  if a in ('اضافة اشتراك','تمديد اشتراك'):
+   try: days=int(v[0])
+   except ValueError: return await reply(i,'أدخل عدد الأيام.')
+   return await subscription(i,self.member,app_commands.Choice(name='مدة',value=days),0,a=='تمديد اشتراك')
+  if a=='حذف كود':
+   db.execute('DELETE FROM codes WHERE g=? AND u=? AND code=?',(g,self.member.id,v[0])); db.commit(); return await reply(i,'تم تنفيذ الحذف.')
+  if a in ('إضافة قسم','تعديل قسم'): return await save_menu(i,*v,a=='تعديل قسم')
+  if a=='حذف قسم': return await delmenu(i,v[0])
+  try: role,rev,log=map(int,v[:3])
+  except ValueError: return await reply(i,'أدخل المعرفات الرقمية.')
+  if not i.guild.get_role(role) or not isinstance(i.guild.get_channel(rev),discord.TextChannel) or not isinstance(i.guild.get_channel(log),discord.TextChannel): return await reply(i,'تحقق من المعرفات.')
+  if any(x and not x.startswith('https://') for x in v[3:]): return await reply(i,'روابط الصور يجب أن تبدأ بـ https://')
+  for k,x in zip(('customer','reviews','product_logs','panel_image','review_image'),[role,rev,log,*v[3:]]):
+   if x: put(g,k,x)
+  await reply(i,'تم حفظ الإعدادات.')
+class MemberPick(discord.ui.View):
+ def __init__(self,action): super().__init__(timeout=180); self.action=action
+ @discord.ui.select(cls=discord.ui.UserSelect,placeholder='اختر العضو')
+ async def choose(self,i,select):
+  if not admin(i): return await reply(i,'للإدارة فقط.')
+  m=select.values[0]; a=self.action
+  if not isinstance(m,discord.Member): return await reply(i,'اختر عضواً في السيرفر.')
+  if a in ('اضافة اشتراك','تمديد اشتراك','حذف كود'): return await i.response.send_modal(Fields(a,m))
+  if a=='حذف اشتراك': return await delsub(i,m)
+  if a=='إضافة عميل': return await addcustomer(i,m)
+  if a=='التحقق من اشتراك':
+   rows=db.execute('SELECT ends FROM subs WHERE g=? AND u=? ORDER BY ends DESC LIMIT 15',(i.guild_id,m.id)).fetchall()
+   lines=[f"{'نشط' if end>time.time() else 'منتهي'} • <t:{end}:F> • <t:{end}:R>" for (end,) in rows]
+   return await i.response.send_message(embed=emb('اشتراكات العضو',m.mention+'\n'+('\n'.join(lines) or 'لا يوجد اشتراك.')+code_text(i.guild_id,m.id)),ephemeral=True)
+  await i.response.defer(ephemeral=True)
+  if not await grant(i,m): return
+  e=emb('VIAGRA | Purchase Completed','شكراً لشرائك من متجرنا.'); e.set_footer(text=str(m.id))
+  await i.channel.send(m.mention,embed=e,view=PurchaseView(),allowed_mentions=discord.AllowedMentions(users=[m])); await reply(i,'تم إرسال رسالة التسليم.')
+class AdminView(discord.ui.View):
+ def __init__(self): super().__init__(timeout=180)
+ @discord.ui.select(placeholder='اختر العملية',options=[discord.SelectOption(label=x) for x in ['اضافة اشتراك','تمديد اشتراك','حذف اشتراك','التحقق من اشتراك','إضافة عميل','تسليم المنتج','حذف كود','إضافة قسم','تعديل قسم','حذف قسم','الإعدادات']])
+ async def choose(self,i,select):
+  if not admin(i): return await reply(i,'للإدارة فقط.')
+  a=select.values[0]
+  if a in ('إضافة قسم','تعديل قسم','حذف قسم','الإعدادات'): return await i.response.send_modal(Fields(a))
+  await i.response.send_message('اختر العضو:',view=MemberPick(a),ephemeral=True)
+@bot.tree.command(name='ادارة',description='لوحة إدارة المتجر')
+@app_commands.default_permissions(administrator=True)
+async def manage(i:discord.Interaction):
+ if not admin(i): return await reply(i,'للإدارة فقط.')
+ await i.response.send_message(embed=emb('VIAGRA | الإدارة','اختر العملية المطلوبة'),view=AdminView(),ephemeral=True)
 bot.run(os.environ['DISCORD_TOKEN'])
